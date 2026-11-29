@@ -12,7 +12,7 @@ name = "trial-dev"
 entry = ["todo", "backlog"]
 # Addresses that may open a group and regroup cards: the same list as .agentkit/boards/dev.toml. Change both together.
 openers = [
-  "claude:e01e14c5-e77f-4b27-87bf-b8332a805de5", # repo
+  "claude:0dff3662-6710-4a26-958a-5d42001d60b9", # repo
   "claude:e4b7c446-de26-4c04-ac94-f01d33f29d7c", # devflow
 ]
 # Address prefixes not taken as the receiver of a question (ask): programs do not read a decide question.
