@@ -17,6 +17,7 @@ def main(argv=()):
     parser.add_argument("--max-line", action="store_true", help="가장 긴 줄의 글자 수만 찍는다")
     parser.add_argument("--min-line", action="store_true", help="가장 짧은 줄의 글자 수만 찍는다")
     parser.add_argument("--blank", action="store_true", help="빈 줄 수만 찍는다")
+    parser.add_argument("--tabs", action="store_true", help="탭 문자 수만 찍는다")
     args = parser.parse_args(list(argv))
     text = sys.stdin.read()
     lines, words, chars = count(text)
@@ -34,6 +35,8 @@ def main(argv=()):
         print(min(map(len, text.splitlines()), default=0))
     elif args.blank:
         print(sum(line == "" for line in text.splitlines()))
+    elif args.tabs:
+        print(text.count("\t"))
     else:
         print(f"{lines} {words} {chars}")
 
