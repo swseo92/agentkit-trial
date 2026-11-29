@@ -20,6 +20,7 @@ def main(argv=()):
     parser.add_argument("--tabs", action="store_true", help="탭 문자 수만 찍는다")
     parser.add_argument("--spaces", action="store_true", help="공백 문자 수만 찍는다")
     parser.add_argument("--digits", action="store_true", help="숫자 문자 수만 찍는다")
+    parser.add_argument("--upper-count", action="store_true", help="대문자 수만 찍는다")
     args = parser.parse_args(list(argv))
     text = sys.stdin.read()
     lines, words, chars = count(text)
@@ -43,6 +44,8 @@ def main(argv=()):
         print(text.count(" "))
     elif args.digits:
         print(sum(char.isdigit() for char in text))
+    elif args.upper_count:
+        print(sum(char.isupper() for char in text))
     else:
         print(f"{lines} {words} {chars}")
 
