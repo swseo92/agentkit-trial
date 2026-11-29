@@ -48,6 +48,9 @@ class WordCount(unittest.TestCase):
     def test_tabs(self):
         self.assertEqual(run("a\tb\t\n", "--tabs"), "2\n")
 
+    def test_spaces(self):
+        self.assertEqual(run("a b c\n", "--spaces"), "2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
