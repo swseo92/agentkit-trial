@@ -57,6 +57,9 @@ class WordCount(unittest.TestCase):
     def test_upper_count(self):
         self.assertEqual(run("aBC d\n", "--upper-count"), "2\n")
 
+    def test_lower_count(self):
+        self.assertEqual(run("aBc\n", "--lower-count"), "2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
