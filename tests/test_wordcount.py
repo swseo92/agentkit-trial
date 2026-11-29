@@ -51,6 +51,9 @@ class WordCount(unittest.TestCase):
     def test_spaces(self):
         self.assertEqual(run("a b c\n", "--spaces"), "2\n")
 
+    def test_digits(self):
+        self.assertEqual(run("a1b22\n", "--digits"), "3\n")
+
 
 if __name__ == "__main__":
     unittest.main()
