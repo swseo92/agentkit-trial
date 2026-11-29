@@ -1,4 +1,4 @@
-# 사용법
+# 사용법 (probe 6203)
 
 1. 검사는 저장소 루트에서 `./check` 하나다. 로컬과 CI가 같은 명령을 쓴다.
 2. `./check`는 `python3 -m unittest discover -s tests -t . -v`를 실행한다.
