@@ -15,6 +15,7 @@ def main(argv=()):
     parser.add_argument("--words-only", action="store_true", help="낱말 수만 찍는다")
     parser.add_argument("--bytes-only", action="store_true", help="UTF-8 바이트 수만 찍는다")
     parser.add_argument("--max-line", action="store_true", help="가장 긴 줄의 글자 수만 찍는다")
+    parser.add_argument("--min-line", action="store_true", help="가장 짧은 줄의 글자 수만 찍는다")
     args = parser.parse_args(list(argv))
     text = sys.stdin.read()
     lines, words, chars = count(text)
@@ -28,6 +29,8 @@ def main(argv=()):
         print(len(text.encode("utf-8")))
     elif args.max_line:
         print(max(map(len, text.splitlines()), default=0))
+    elif args.min_line:
+        print(min(map(len, text.splitlines()), default=0))
     else:
         print(f"{lines} {words} {chars}")
 
