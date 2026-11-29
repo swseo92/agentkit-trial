@@ -36,6 +36,9 @@ class WordCount(unittest.TestCase):
     def test_bytes_only(self):
         self.assertEqual(run("안\n", "--bytes-only"), "4\n")
 
+    def test_max_line(self):
+        self.assertEqual(run("ab\nabcd\n", "--max-line"), "4\n")
+
 
 if __name__ == "__main__":
     unittest.main()
