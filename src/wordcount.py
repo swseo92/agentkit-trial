@@ -22,6 +22,7 @@ def main(argv=()):
     parser.add_argument("--digits", action="store_true", help="숫자 문자 수만 찍는다")
     parser.add_argument("--upper-count", action="store_true", help="대문자 수만 찍는다")
     parser.add_argument("--lower-count", action="store_true", help="소문자 수만 찍는다")
+    parser.add_argument("--vowels", action="store_true", help="모음 수만 찍는다")
     args = parser.parse_args(list(argv))
     text = sys.stdin.read()
     lines, words, chars = count(text)
@@ -49,6 +50,8 @@ def main(argv=()):
         print(sum(char.isupper() for char in text))
     elif args.lower_count:
         print(sum(char.islower() for char in text))
+    elif args.vowels:
+        print(sum(char in "aeiouAEIOU" for char in text))
     else:
         print(f"{lines} {words} {chars}")
 
