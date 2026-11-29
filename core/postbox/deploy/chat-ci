@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# CI's chat test server (card 4350): the chat server's contract tests run in CI on it.
+#   chat-ci up     start it and print connection settings and log directory for $GITHUB_ENV
+#   chat-ci down   stop it and drop its database
+#   chat-ci logs   print the retained logs into the CI job log
+# Why not deploy/chat-test (containers): the self-hosted runners have no docker (docs/decisions/2026-11-13-ci-runners.md),
+# and runners are not hand-provisioned (no-human-steps). So the job brings its own server, like tools/ci_chrome.py:
+# the Mattermost Team Edition release tarball, the same version as production and chat-test (12.1.0), SHA256 pinned,
+# kept in the runner's tool cache (a repeat run downloads nothing), run as the runner user (no sudo, no packages).
+# It gets its own PostgreSQL in the job's temp folder, not the runner's shared test PostgreSQL: on that one (256M, also
+# used by the kanban tests in the same run) the first CI run put the database into crash recovery mid-run and failed both
+# pieces (run 44384501131). The PostgreSQL build is the zonky embedded-postgres binaries (16.15, the production DB's version),
+# a jar from Maven Central, SHA256 pinned, user space. Listens on 127.0.0.1 only, password in a 0600 file.
+# Test-only data: an admin made by deploy/chat-init on this empty server, its token in a 0600 file under RUNNER_TEMP.
+# The server listens on 127.0.0.1 on a free port only. Bump: change a VERSION and its SHA256 together (and chat-test's digest).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+MM_VERSION=12.1.0
+PG_VERSION=16.15.0
+# The build is picked by machine (decision 202, card 5992; as tools/ci_chrome.py): x86_64 → linux-amd64, aarch64 → linux-arm64
+# (the Mac Docker runners are arm64-native). Same versions on both. Each SHA256 is the one the vendor publishes:
+# Mattermost <tarball url>.sha256, Maven Central <jar url>.sha256. Any other machine: no pinned build, stop.
+case $(uname -m) in
+  x86_64|amd64)
+    MM_ARCH=amd64 MM_SHA256=c54bf811a9c1b3b893b969d3ce4045ad982af26be7a0e67ee2a8a61a53969602
+    PG_ARCH=amd64 PG_SHA256=653abc065c682b85d3da50168fb95dc524bd85426cdec9ce3695a550ef431df2 PG_TXZ=postgres-linux-x86_64.txz ;;
+  aarch64|arm64)
+    MM_ARCH=arm64 MM_SHA256=3f2fbd8484c5f5fb7d132d2b395272065ef75b048195d0ff045aec37977045e2
+    PG_ARCH=arm64v8 PG_SHA256=f846a9989d686b7977d6eca9bc9d8b2b69e3f70c7eb60e032197d9c574a6136c PG_TXZ=postgres-linux-arm_64.txz ;;
+  *) echo "no pinned chat server build for $(uname -m)" >&2; exit 1 ;;
+esac
+MM_URL=https://releases.mattermost.com/$MM_VERSION/mattermost-team-$MM_VERSION-linux-$MM_ARCH.tar.gz
+PG_URL=https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-$PG_ARCH/$PG_VERSION/embedded-postgres-binaries-linux-$PG_ARCH-$PG_VERSION.jar
+tools=${RUNNER_TOOL_CACHE:-${TMPDIR:-/tmp}/tool-cache}
+# The cache folders carry the platform: a version-only path would reuse another machine's build (card 5992, as Chrome's card 5994).
+mm=$tools/mattermost-team/$MM_VERSION/linux-$MM_ARCH/mattermost
+pg=$tools/embedded-postgres/$PG_VERSION/linux-$PG_ARCH
+state=${RUNNER_TEMP:-${TMPDIR:-/tmp}}/postbox-chat-ci
+# Up to 10 minutes for each start: a runner at Nice 19 under host load is slow, not hung. The wait ends at once if the process exits.
+START_LIMIT_S=600
+
+# fetch <url> <sha256> <dest dir> <unpack: python code reading the file at argv[1] into the folder argv[2]> [argv[3] for it]
+fetch() {
+  local url=$1 sum=$2 dest=$3 unpack=$4 tmp
+  [ -d "$dest" ] && return
+  mkdir -p "$(dirname "$dest")"
+  tmp=$(mktemp -d "$dest.XXXXXX")
+  # Retries with backoff on transient failures; --speed-* bounds silence (a real hang), not total time.
+  curl -fsSL --retry 6 --retry-all-errors --speed-limit 1 --speed-time 60 -o "$tmp/download" "$url"
+  echo "$sum  $tmp/download" | sha256sum -c --quiet - || { rm -rf "$tmp"; echo "checksum mismatch for $url" >&2; return 1; }
+  mkdir "$tmp/out"
+  python3 -c "$unpack" "$tmp/download" "$tmp/out" "${5:-}"
+  mv -T "$tmp/out" "$dest" 2>/dev/null || true  # another job may have put it there first
+  rm -rf "$tmp"
+}
+
+install() {
+  fetch "$MM_URL" "$MM_SHA256" "$(dirname "$mm")" 'import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="tar")'
+  fetch "$PG_URL" "$PG_SHA256" "$pg" 'import io, sys, tarfile, zipfile
+txz = zipfile.ZipFile(sys.argv[1]).read(sys.argv[3])
+tarfile.open(fileobj=io.BytesIO(txz), mode="r:xz").extractall(sys.argv[2], filter="tar")' "$PG_TXZ"
+}
+
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+
+# wait_for <what> <pid> <check command…>: until the check passes; stop with the log if the process exits or the limit passes.
+wait_for() {
+  local what=$1 pid=$2 started=$SECONDS
+  shift 2
+  until "$@"; do
+    if ! kill -0 "$pid" 2>/dev/null || (( SECONDS - started > START_LIMIT_S )); then
+      echo "$what did not come up (exited or ${START_LIMIT_S}s passed); its log:" >&2
+      tail -n 40 "$state/$what.log" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+  echo "$what up in $((SECONDS - started))s" >&2
+}
+
+stop() {  # stop <pid file>
+  [ -s "$1" ] || return 0
+  local pid
+  pid=$(cat "$1")
+  # TERM, not INT: a background job of a non-interactive shell starts with SIGINT ignored, so INT never stopped them.
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 1; done
+  kill -9 "$pid" 2>/dev/null || true
+}
+
+# The chat server stamps post times from the wall clock, and order and unread counts follow those times. A wall clock that
+# steps (back or forward) during the run misorders them, so the watcher records every step over 5 ms against the monotonic
+# clock and down prints them: a failure next to a step is the runner's clock, not the connector.
+watch_clock() {
+  python3 -c '
+import sys, time
+base = time.time() - time.monotonic()
+while True:
+    time.sleep(0.2)
+    off = time.time() - time.monotonic()
+    if abs(off - base) > 0.005:
+        print(f"{time.strftime("%H:%M:%S")} wall clock stepped {(off - base) * 1000:+.0f} ms", flush=True)
+        base = off
+' >"$state/clock.log" 2>/dev/null </dev/null &
+  echo $! >"$state/clock.pid"
+}
+
+# The server's listener, seen from inside the job once a second: every change between answering and not is logged with
+# the listening sockets at that moment. Tells a server that stopped listening from connections refused on the way.
+watch_server() {
+  (
+    last=up
+    while sleep 1; do
+      if reply=$(curl -fsS -m 5 -o /dev/null -w 'http=%{http_code} peer=%{remote_ip}:%{remote_port}' "$1/api/v4/system/ping" 2>&1); then now=up; else now=down; fi
+      if [ "$now" != "$last" ]; then
+        echo "$(date -u +%H:%M:%S) server $now ($(ss -ltn 2>/dev/null | grep -c ":${1##*:} ") listening sockets on its port)"
+        echo "$reply"
+        last=$now
+      fi
+    done
+  ) >"$state/serverwatch.log" 2>/dev/null </dev/null &
+  echo $! >"$state/serverwatch.pid"
+}
+
+# Baseline and pre-cleanup facts: an OOM kill may leave no final line in the victim's own log.
+resources() {
+  [ -d "$state" ] || return 0
+  {
+    date -u +%FT%TZ
+    local group
+    if [ -r /proc/self/cgroup ]; then
+      group=$(awk -F: '$1 == "0" { print $3 }' /proc/self/cgroup)
+      echo "cgroup: $group"
+      for file in memory.events memory.current memory.max memory.peak; do
+        echo "$file:"
+        cat "/sys/fs/cgroup$group/$file" 2>&1 || true
+      done
+    else
+      echo "cgroup memory facts unavailable on this OS: no /proc/self/cgroup"
+    fi
+    for what in mattermost postgres; do
+      if [ -s "$state/$what.pid" ]; then
+        echo "$what process:"
+        ps -o pid,ppid,stat,rss,comm -p "$(cat "$state/$what.pid")" || true
+      fi
+    done
+  } >>"$state/resources.log"
+}
+
+down() {
+  resources
+  if [ -f "$state/resources.log" ]; then cat "$state/resources.log"; fi
+  stop "$state/serverwatch.pid"
+  if [ -f "$state/serverwatch.log" ]; then
+    if [ -s "$state/serverwatch.log" ]; then echo "server answer changes during the run:"; cat "$state/serverwatch.log"; else echo "server: answered every second during the run"; fi
+  fi
+  if [ -f "$state/mattermost.log" ]; then
+    echo "server errors and warnings (last 40):"
+    grep -E '"level":"(error|warn|fatal|critical)"|^(error|warn|fatal)' "$state/mattermost.log" | tail -n 40 | cut -c1-400 || true
+  fi
+  stop "$state/clock.pid"
+  if [ -f "$state/clock.log" ]; then
+    if [ -s "$state/clock.log" ]; then echo "wall clock steps during the run:"; cat "$state/clock.log"; else echo "wall clock: no step over 5 ms during the run"; fi
+  fi
+  # A server that is already gone before down died during the run: say so with its log, before the folder goes.
+  for what in mattermost postgres; do
+    if [ -s "$state/$what.pid" ] && ! kill -0 "$(cat "$state/$what.pid")" 2>/dev/null; then
+      echo "$what had already exited before down; the end of its log:"
+      tail -n 60 "$state/$what.log" 2>/dev/null || true
+    fi
+  done
+  stop "$state/mattermost.pid"
+  stop "$state/postgres.pid"
+  # Keep only logs (never config, passwords, tokens or database contents) for failure diagnostics.
+  if [ -d "$state" ]; then
+    mkdir -p "$state-diagnostics"
+    cp "$state/"*.log "$state-diagnostics/" 2>/dev/null || true
+    for what in mattermost postgres; do
+      echo "$what log tail:"
+      tail -n 60 "$state/$what.log" 2>/dev/null || true
+    done
+  fi
+  rm -rf "$state"  # machine-made job state; diagnostics above survive cleanup
+}
+
+case ${1:-} in
+  pins) printf '%s %s\n%s %s\n' "$MM_URL" "$MM_SHA256" "$PG_URL" "$PG_SHA256" ;;  # what up would download (the test reads it)
+  up)
+    install >&2
+    down >&2
+    if [ -d "$state-diagnostics" ]; then
+      rm -rf "$state-diagnostics"  # superseded job diagnostics; the previous job printed its logs
+      echo "removed superseded chat job diagnostics" >&2
+    fi
+    mkdir -p "$state"/{data,plugins,client-plugins,logs}
+    resources
+    watch_clock
+    cp "$mm/config/config.json" "$state/config.json"
+    pgport=$(free_port)
+    pw=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    (umask 077; printf '%s\n' "$pw" >"$state/pg.pw")
+    "$pg/bin/initdb" -D "$state/pg" -U postbox --pwfile="$state/pg.pw" --auth-host=scram-sha-256 --auth-local=trust -E UTF8 --locale=C >"$state/postgres.log" 2>&1
+    # Test data only: fsync off. Listens on 127.0.0.1 and a socket in the job's own folder.
+    "$pg/bin/postgres" -D "$state/pg" -h 127.0.0.1 -p "$pgport" -k "$state" -c fsync=off -c full_page_writes=off \
+      -c synchronous_commit=off -c max_connections=200 >>"$state/postgres.log" 2>&1 </dev/null &
+    echo $! >"$state/postgres.pid"
+    pg_ready() { [ "$(sed -n 8p "$state/pg/postmaster.pid" 2>/dev/null | tr -d ' ')" = ready ]; }
+    wait_for postgres "$!" pg_ready
+    datasource="postgres://postbox:$pw@127.0.0.1:$pgport/postgres?sslmode=disable&connect_timeout=10"
+    port=$(free_port)
+    url=http://127.0.0.1:$port
+    socket=$state/mm.socket
+    # Same settings as deploy/chat-test; paths moved out of the (shared, cached) install folder into this job's state.
+    (
+      cd "$mm"
+      export MM_SQLSETTINGS_DRIVERNAME=postgres MM_SQLSETTINGS_DATASOURCE=$datasource \
+        MM_SERVICESETTINGS_SITEURL=$url MM_SERVICESETTINGS_LISTENADDRESS=127.0.0.1:$port \
+        MM_SERVICESETTINGS_ENABLELOCALMODE=true MM_SERVICESETTINGS_LOCALMODESOCKETLOCATION=$socket \
+        MM_SERVICESETTINGS_ENABLEBOTACCOUNTCREATION=true MM_SERVICESETTINGS_ENABLEUSERACCESSTOKENS=true \
+        MM_TEAMSETTINGS_RESTRICTDIRECTMESSAGE=team MM_TEAMSETTINGS_ENABLEOPENSERVER=false MM_TEAMSETTINGS_ENABLEUSERCREATION=false \
+        MM_EMAILSETTINGS_ENABLESIGNINWITHEMAIL=false MM_EMAILSETTINGS_ENABLESIGNINWITHUSERNAME=false \
+        MM_FILESETTINGS_ENABLEFILEATTACHMENTS=false MM_FILESETTINGS_DIRECTORY=$state/data/ \
+        MM_LOGSETTINGS_ENABLEDIAGNOSTICS=false MM_SERVICESETTINGS_ENABLESECURITYFIXALERT=false \
+        MM_EMAILSETTINGS_SENDPUSHNOTIFICATIONS=false MM_EMAILSETTINGS_SENDEMAILNOTIFICATIONS=false \
+        MM_PLUGINSETTINGS_ENABLE=false MM_PLUGINSETTINGS_DIRECTORY=$state/plugins MM_PLUGINSETTINGS_CLIENTDIRECTORY=$state/client-plugins \
+        MM_LOGSETTINGS_ENABLEFILE=false MM_LOGSETTINGS_FILELOCATION=$state/logs MM_NOTIFICATIONLOGSETTINGS_ENABLEFILE=false
+      exec bin/mattermost --config "$state/config.json"
+    ) >"$state/mattermost.log" 2>&1 </dev/null &
+    echo $! >"$state/mattermost.pid"
+    ping() { curl -fsS -m 5 "$url/api/v4/system/ping" >/dev/null 2>&1; }
+    wait_for mattermost "$!" ping
+    watch_server "$url"
+    env_file=$state/admin.cred  # not *.env: the session secret hook blocks that name (card 2246)
+    (umask 077; : >"$env_file")
+    (cd "$root" && CHAT_MMCTL=$mm/bin/mmctl MMCTL_LOCAL_SOCKET_PATH=$socket POSTBOX_CHAT_URL=$url \
+      POSTBOX_CMD="uv run -q --package postbox postbox" "$here/chat-init" - "$env_file") >&2
+    # As chat-test: through config, not env, because the limit test lowers it and puts it back while running.
+    MMCTL_LOCAL_SOCKET_PATH=$socket "$mm/bin/mmctl" --local config set TeamSettings.MaxUsersPerTeam 2000 >&2
+    printf 'POSTBOX_TEST_CHAT_URL=%s\nPOSTBOX_TEST_CHAT_ENV_FILE=%s\nPOSTBOX_TEST_CHAT_LOG_DIR=%s\n' "$url" "$env_file" "$state" ;;
+  down) down ;;
+  logs)
+    for log in "$state-diagnostics/"*.log; do
+      [ -f "$log" ] || continue
+      echo "::group::$(basename "$log")"
+      cat "$log"
+      echo "::endgroup::"
+    done ;;
+  *) echo "usage: chat-ci up | down | logs" >&2; exit 2 ;;
+esac

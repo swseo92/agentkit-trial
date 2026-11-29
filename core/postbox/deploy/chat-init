@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# 대화 서버 첫 준비. 사람 손 없이, 몇 번을 돌려도 같다.
+#   chat-init [컨테이너=postbox-chat-app-1] [자격 파일=~/.config/postbox/chat.env]
+# 하는 일: 관리자 계정과 토큰(자격 파일에만 적는다), 글 삭제·수정 권한 제거, 워크스페이스(postbox init).
+set -euo pipefail
+app=${1:-postbox-chat-app-1}
+env_file=${2:-$HOME/.config/postbox/chat.env}
+# CHAT_MMCTL: the path of a local mmctl when the server runs as this user without a container (deploy/chat-ci, CI).
+# Otherwise mmctl runs inside the container $app.
+if [ -n "${CHAT_MMCTL:-}" ]; then
+  mm() { "$CHAT_MMCTL" --local "$@"; }
+else
+  mm() { docker exec "$app" mmctl --local "$@"; }
+fi
+umask 077
+if ! grep -q '^POSTBOX_CHAT_ADMIN_TOKEN=' "$env_file" 2>/dev/null; then
+  # 관리자 계정은 가져오기(import)로 만든다: 비밀번호를 넘기지 않아 서버가 아무도 모르는 값을 정하고,
+  # 명령의 인자에 비밀번호가 오가지 않는다(`ps`에 보이지 않는다). 봇은 관리자가 될 수 없다: 봇은 봇을 만들지 못한다(POST /bots 403).
+  # 다시 돌리면 있는 계정을 쓴다.
+  if ! mm user search postbox-admin >/dev/null 2>&1; then
+    dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+    python3 - "$dir/admin.zip" <<'PY'
+import json, sys, zipfile
+lines = [{"type": "version", "version": 1},
+         {"type": "user", "user": {"username": "postbox-admin", "email": "admin@postbox.invalid", "roles": "system_user system_admin"}}]
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("import.jsonl", "".join(json.dumps(l) + "\n" for l in lines))
+PY
+    chmod 644 "$dir/admin.zip"  # 서버(다른 uid)가 읽는다. 비밀이 없는 파일이다
+    if [ -n "${CHAT_MMCTL:-}" ]; then
+      zip=$dir/admin.zip  # the local server reads it where it is
+    else
+      zip=/tmp/postbox-admin.zip
+      docker cp "$dir/admin.zip" "$app:$zip"  # 이미지에 셸이 없어 지우지 못하고 컨테이너를 다시 만들 때 사라진다
+    fi
+    job=$(mm import process --bypass-upload --extract-content=false "$zip" | sed -n 's/.*ID: //p')
+    for _ in $(seq 60); do
+      status=$(mm import job show "$job" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d[0] if isinstance(d,list) else d)["status"])')
+      case $status in pending|in_progress) sleep 1 ;; *) break ;; esac
+    done
+    [ "$status" = success ] || { echo "관리자 계정 가져오기 실패: 작업 $job 상태 $status" >&2; exit 1; }
+  fi
+  token=$(mm token generate postbox-admin postbox --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d[0] if isinstance(d,list) else d)["token"])')
+  echo "POSTBOX_CHAT_ADMIN_TOKEN=$token" >> "$env_file"
+fi
+chmod 600 "$env_file"  # umask는 새 파일에만 듣는다: 이미 있던 파일의 옛 권한을 맞춘다
+# 글은 지워지지 않고 쌓인다: 막는 설정 키가 없어 역할에서 권한을 뺀다.
+for role in channel_user channel_admin team_admin; do
+  mm permissions remove "$role" delete_post delete_others_posts edit_post edit_others_posts >/dev/null
+done
+POSTBOX_STORE=chat POSTBOX_CHAT_ENV_FILE=$env_file ${POSTBOX_CMD:-postbox} init
