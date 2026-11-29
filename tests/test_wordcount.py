@@ -39,6 +39,9 @@ class WordCount(unittest.TestCase):
     def test_max_line(self):
         self.assertEqual(run("ab\nabcd\n", "--max-line"), "4\n")
 
+    def test_min_line(self):
+        self.assertEqual(run("ab\nabcd\n", "--min-line"), "2\n")
+
 
 if __name__ == "__main__":
     unittest.main()
