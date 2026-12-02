@@ -94,6 +94,14 @@ from = "doing"
 to = "done"
 need = [["result"]]
 
+# A backlog card whose PRs are merged and installed (or closed) closes to done with a result (agentkit card 707, #2376).
+[[moves]]
+from = "backlog"
+to = "done"
+need = [["result"]]
+by = ["plugin:dev-flow"]
+by_note = "use dev done"
+
 [[moves]]
 from = "backlog"
 to = "cancelled"
