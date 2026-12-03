@@ -1,5 +1,6 @@
 """표준 입력을 읽어 줄·낱말·글자 수를 한 줄로 찍는다."""
 import argparse
+import string
 import sys
 
 
@@ -23,6 +24,7 @@ def main(argv=()):
     parser.add_argument("--upper-count", action="store_true", help="대문자 수만 찍는다")
     parser.add_argument("--lower-count", action="store_true", help="소문자 수만 찍는다")
     parser.add_argument("--vowels", action="store_true", help="모음 수만 찍는다")
+    parser.add_argument("--punct", action="store_true", help="ASCII 문장 부호 수만 찍는다")
     args = parser.parse_args(list(argv))
     text = sys.stdin.read()
     lines, words, chars = count(text)
@@ -52,6 +54,8 @@ def main(argv=()):
         print(sum(char.islower() for char in text))
     elif args.vowels:
         print(sum(char in "aeiouAEIOU" for char in text))
+    elif args.punct:
+        print(sum(char in string.punctuation for char in text))
     else:
         print(f"{lines} {words} {chars}")
 
