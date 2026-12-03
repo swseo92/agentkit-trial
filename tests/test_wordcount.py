@@ -63,6 +63,9 @@ class WordCount(unittest.TestCase):
     def test_vowels(self):
         self.assertEqual(run("Aeb\n", "--vowels"), "2\n")
 
+    def test_punct(self):
+        self.assertEqual(run("a,b.c!\n", "--punct"), "3\n")
+
 
 if __name__ == "__main__":
     unittest.main()
